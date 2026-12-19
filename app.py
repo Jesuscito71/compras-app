@@ -7,15 +7,17 @@ from dataclasses import dataclass
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 import streamlit as st
 
 try:
-    from PIL import Image
+    from PIL import Image, ImageFilter, ImageOps
 except ImportError:
     Image = None
+    ImageFilter = None
+    ImageOps = None
 
 try:
     import pytesseract
@@ -100,7 +102,7 @@ def leer_codigos_bytes(data: bytes) -> List[str]:
         raise RuntimeError(
             "Falta pyzbar o libzbar0. Revisa requirements.txt y packages.txt."
         )
-    img = Image.open(BytesIO(data))
+    img = ImageOps.exif_transpose(Image.open(BytesIO(data)))
     resultados = pyzbar_decode(img)
     if not resultados:
         gris = img.convert("L")
@@ -113,20 +115,93 @@ def leer_codigos_bytes(data: bytes) -> List[str]:
     return codigos
 
 
+def preprocesar_imagen_ticket(data: bytes, rotacion: int = 0) -> "Image.Image":
+    if Image is None or ImageOps is None or ImageFilter is None:
+        raise RuntimeError("Falta pillow en el entorno.")
+    img = Image.open(BytesIO(data))
+    # Corrige la orientación EXIF de las fotos sacadas con el móvil
+    img = ImageOps.exif_transpose(img)
+    if rotacion:
+        img = img.rotate(-rotacion, expand=True)
+
+    # Ajusta tamaño para que Tesseract lea texto nítido sin saturar memoria
+    w, h = img.size
+    if w > 1800:
+        ratio = 1800 / float(w)
+        img = img.resize((1800, int(h * ratio)), Image.Resampling.LANCZOS)
+    elif w < 900:
+        ratio = 1200 / float(w)
+        img = img.resize((1200, int(h * ratio)), Image.Resampling.LANCZOS)
+
+    gris = img.convert("L")
+    gris = ImageOps.autocontrast(gris, cutoff=2)
+    gris = gris.filter(ImageFilter.SHARPEN)
+    return gris
+
+
+def ocr_imagen_bytes(data: bytes, rotacion: int = 0) -> Tuple[str, "Image.Image"]:
+    if pytesseract is None:
+        raise RuntimeError("Falta pytesseract en el entorno.")
+    img_proc = preprocesar_imagen_ticket(data, rotacion=rotacion)
+    try:
+        texto = pytesseract.image_to_string(
+            img_proc, lang="spa", config="--oem 3 --psm 4"
+        )
+    except pytesseract.TesseractError:
+        texto = pytesseract.image_to_string(img_proc, config="--oem 3 --psm 4")
+    return texto, img_proc
+
+
 def parsear_texto_ticket(
     texto: str, comercio: str, fecha: str
 ) -> List[LineaTicket]:
     comercio_norm = comercio.strip().upper()
     lineas_validas: List[LineaTicket] = []
 
+    # Mercadona: "2 LECHE DESNATADA 0,95 1,90"
     patron_completo = re.compile(
         r"^(?P<cant>\d+(?:[.,]\d+)?)\s+(?P<prod>.+?)\s+(?P<p_ud>\d+[.,]\d{2})\s+(?P<imp>\d+[.,]\d{2})$"
     )
+    # Hipercor / ECI: "PATATAS FRITAS 1 B 2,27"
+    patron_hipercor = re.compile(
+        r"^(?P<prod>.+?)\s+(?P<cant>\d+)\s+[ABCabc]\s+(?P<imp>\d+[.,]\d{2})$"
+    )
+    # Genérico: "PATATAS FRITAS 2,27"
     patron_simple = re.compile(r"^(?P<prod>.+?)\s+(?P<imp>\d+[.,]\d{2})$")
+
+    ignorar = (
+        "TOTAL",
+        "SUBTOTAL",
+        "TARJETA",
+        "EFECTIVO",
+        "CAMBIO",
+        "IVA",
+        "DESCUENTO",
+        "BASE",
+        "CUOTA",
+        "PRECIO UNITARIO",
+        "IMP ",
+    )
 
     for raw_line in texto.splitlines():
         linea = raw_line.strip()
         if not linea:
+            continue
+
+        linea_up = linea.upper()
+        if any(linea_up.startswith(p) or p in linea_up for p in ignorar):
+            continue
+
+        m_hip = patron_hipercor.match(linea)
+        if m_hip:
+            cant = float(m_hip.group("cant"))
+            imp = float(m_hip.group("imp").replace(",", "."))
+            p_ud = round(imp / cant, 2) if cant > 0 else imp
+            prod = normalizar_texto(m_hip.group("prod"))
+            if prod:
+                lineas_validas.append(
+                    LineaTicket(comercio_norm, fecha, prod, cant, p_ud, imp)
+                )
             continue
 
         m = patron_completo.match(linea)
@@ -135,32 +210,22 @@ def parsear_texto_ticket(
             p_ud = float(m.group("p_ud").replace(",", "."))
             imp = float(m.group("imp").replace(",", "."))
             prod = normalizar_texto(m.group("prod"))
-            lineas_validas.append(
-                LineaTicket(comercio_norm, fecha, prod, cant, p_ud, imp)
-            )
+            if prod:
+                lineas_validas.append(
+                    LineaTicket(comercio_norm, fecha, prod, cant, p_ud, imp)
+                )
             continue
 
         m2 = patron_simple.match(linea)
         if m2:
             imp = float(m2.group("imp").replace(",", "."))
             prod = normalizar_texto(m2.group("prod"))
-            if prod in {"TOTAL", "SUBTOTAL", "TARJETA", "EFECTIVO", "CAMBIO", "IVA"}:
-                continue
-            lineas_validas.append(
-                LineaTicket(comercio_norm, fecha, prod, 1.0, imp, imp)
-            )
+            if prod:
+                lineas_validas.append(
+                    LineaTicket(comercio_norm, fecha, prod, 1.0, imp, imp)
+                )
 
     return lineas_validas
-
-
-def ocr_imagen_bytes(data: bytes) -> str:
-    if Image is None or pytesseract is None:
-        raise RuntimeError("Falta pillow o pytesseract en el entorno.")
-    img = Image.open(BytesIO(data)).convert("L")
-    try:
-        return pytesseract.image_to_string(img, lang="spa", config="--psm 6")
-    except pytesseract.TesseractError:
-        return pytesseract.image_to_string(img, config="--psm 6")
 
 
 def guardar_lineas(conn: sqlite3.Connection, lineas: List[LineaTicket]) -> int:
@@ -503,15 +568,21 @@ with tab_tickets:
     foto_ticket = st.camera_input("Sacar foto al ticket") or st.file_uploader(
         "O subir imagen de ticket", type=["jpg", "jpeg", "png", "webp"]
     )
+    rotacion = st.selectbox("Rotar imagen si sale tumbada", [0, 90, 180, 270], index=0)
+
     texto_ocr = ""
     if foto_ticket is not None:
         try:
-            texto_ocr = ocr_imagen_bytes(foto_ticket.getvalue())
+            texto_ocr, img_proc = ocr_imagen_bytes(
+                foto_ticket.getvalue(), rotacion=rotacion
+            )
+            with st.expander("Ver imagen procesada para OCR"):
+                st.image(img_proc, use_container_width=True)
         except Exception as exc:
             st.warning(f"OCR no disponible aquí: {exc}")
 
     texto_editado = st.text_area(
-        "Revisa o pega líneas del ticket", value=texto_ocr, height=180
+        "Revisa o pega líneas del ticket", value=texto_ocr, height=220
     )
     if st.button("Guardar ticket y marcar lista", type="primary"):
         lineas = parsear_texto_ticket(texto_editado, comercio, fecha_ticket)
