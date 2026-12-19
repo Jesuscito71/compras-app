@@ -1,0 +1,452 @@
+import json
+import re
+import sqlite3
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from datetime import datetime
+from io import BytesIO
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import pandas as pd
+import streamlit as st
+
+try:
+    from PIL import Image
+except ImportError:
+    Image = None
+
+try:
+    import pytesseract
+except ImportError:
+    pytesseract = None
+
+DB_PATH = Path("tickets_compras.db")
+
+
+@dataclass
+class LineaTicket:
+    comercio: str
+    fecha: str
+    producto: str
+    cantidad: float
+    precio_unitario: float
+    importe: float
+    ean: Optional[str] = None
+
+
+def init_db(db_path: Path = DB_PATH) -> sqlite3.Connection:
+    conn = sqlite3.connect(db_path, check_same_thread=False)
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS compras (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            comercio TEXT NOT NULL,
+            fecha TEXT NOT NULL,
+            producto TEXT NOT NULL,
+            ean TEXT,
+            cantidad REAL NOT NULL,
+            precio_unitario REAL NOT NULL,
+            importe REAL NOT NULL,
+            creado_en TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS lista_compra (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            item TEXT NOT NULL UNIQUE,
+            comprado INTEGER NOT NULL DEFAULT 0,
+            actualizado_en TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS catalogo_ean (
+            ean TEXT PRIMARY KEY,
+            item_lista TEXT,
+            nombre_api TEXT,
+            marca TEXT,
+            cantidad_envase TEXT,
+            ingredientes TEXT,
+            alergenos TEXT,
+            nutriscore TEXT,
+            nutrientes_json TEXT,
+            actualizado_en TEXT NOT NULL
+        )
+        """
+    )
+    conn.commit()
+    return conn
+
+
+def normalizar_texto(texto: str) -> str:
+    limpio = re.sub(r"\s+", " ", texto.strip().upper())
+    limpio = re.sub(r"[^\w\s%/-]", "", limpio)
+    return limpio
+
+
+def parsear_texto_ticket(
+    texto: str, comercio: str, fecha: str
+) -> List[LineaTicket]:
+    comercio_norm = comercio.strip().upper()
+    lineas_validas: List[LineaTicket] = []
+
+    patron_completo = re.compile(
+        r"^(?P<cant>\d+(?:[.,]\d+)?)\s+(?P<prod>.+?)\s+(?P<p_ud>\d+[.,]\d{2})\s+(?P<imp>\d+[.,]\d{2})$"
+    )
+    patron_simple = re.compile(r"^(?P<prod>.+?)\s+(?P<imp>\d+[.,]\d{2})$")
+
+    for raw_line in texto.splitlines():
+        linea = raw_line.strip()
+        if not linea:
+            continue
+
+        m = patron_completo.match(linea)
+        if m:
+            cant = float(m.group("cant").replace(",", "."))
+            p_ud = float(m.group("p_ud").replace(",", "."))
+            imp = float(m.group("imp").replace(",", "."))
+            prod = normalizar_texto(m.group("prod"))
+            lineas_validas.append(
+                LineaTicket(comercio_norm, fecha, prod, cant, p_ud, imp)
+            )
+            continue
+
+        m2 = patron_simple.match(linea)
+        if m2:
+            imp = float(m2.group("imp").replace(",", "."))
+            prod = normalizar_texto(m2.group("prod"))
+            if prod in {"TOTAL", "SUBTOTAL", "TARJETA", "EFECTIVO", "CAMBIO", "IVA"}:
+                continue
+            lineas_validas.append(
+                LineaTicket(comercio_norm, fecha, prod, 1.0, imp, imp)
+            )
+
+    return lineas_validas
+
+
+def ocr_imagen_bytes(data: bytes) -> str:
+    if Image is None or pytesseract is None:
+        raise RuntimeError("Falta pillow o pytesseract en el entorno.")
+    img = Image.open(BytesIO(data)).convert("L")
+    try:
+        return pytesseract.image_to_string(img, lang="spa", config="--psm 6")
+    except pytesseract.TesseractError:
+        return pytesseract.image_to_string(img, config="--psm 6")
+
+
+def guardar_lineas(conn: sqlite3.Connection, lineas: List[LineaTicket]) -> int:
+    if not lineas:
+        return 0
+    ahora = datetime.now().isoformat(timespec="seconds")
+    conn.executemany(
+        """
+        INSERT INTO compras (comercio, fecha, producto, ean, cantidad, precio_unitario, importe, creado_en)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        [
+            (
+                l.comercio,
+                l.fecha,
+                l.producto,
+                l.ean,
+                l.cantidad,
+                l.precio_unitario,
+                l.importe,
+                ahora,
+            )
+            for l in lineas
+        ],
+    )
+    conn.commit()
+    return len(lineas)
+
+
+def importar_lista_keep_texto(conn: sqlite3.Connection, texto_keep: str) -> int:
+    ahora = datetime.now().isoformat(timespec="seconds")
+    añadidos = 0
+    for raw in texto_keep.splitlines():
+        linea = raw.strip()
+        if not linea:
+            continue
+        linea = re.sub(r"^[-*•]\s*", "", linea)
+        comprado = 0
+        if re.match(r"^\[[xX]\]\s*", linea):
+            comprado = 1
+            linea = re.sub(r"^\[[xX]\]\s*", "", linea)
+        elif re.match(r"^\[\s*\]\s*", linea):
+            linea = re.sub(r"^\[\s*\]\s*", "", linea)
+
+        item = normalizar_texto(linea)
+        if not item:
+            continue
+
+        conn.execute(
+            """
+            INSERT INTO lista_compra (item, comprado, actualizado_en)
+            VALUES (?, ?, ?)
+            ON CONFLICT(item) DO UPDATE SET
+                comprado = excluded.comprado,
+                actualizado_en = excluded.actualizado_en
+            """,
+            (item, comprado, ahora),
+        )
+        añadidos += 1
+    conn.commit()
+    return añadidos
+
+
+def marcar_comprados_desde_ticket(
+    conn: sqlite3.Connection, lineas: List[LineaTicket]
+) -> int:
+    cur = conn.execute("SELECT id, item FROM lista_compra WHERE comprado = 0")
+    pendientes = cur.fetchall()
+    ahora = datetime.now().isoformat(timespec="seconds")
+    nombres_ticket = [l.producto for l in lineas]
+    marcados = 0
+    for item_id, item_nombre in pendientes:
+        if any(item_nombre in nt or nt in item_nombre for nt in nombres_ticket):
+            conn.execute(
+                "UPDATE lista_compra SET comprado = 1, actualizado_en = ? WHERE id = ?",
+                (ahora, item_id),
+            )
+            marcados += 1
+    conn.commit()
+    return marcados
+
+
+def consultar_open_food_facts(ean: str) -> Optional[Dict[str, Any]]:
+    url = f"https://world.openfoodfacts.org/api/v2/product/{ean}.json"
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "StreamlitComprasLocal/1.0"}
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError):
+        return None
+
+    if data.get("status") != 1:
+        return None
+
+    prod = data.get("product", {})
+    nutriments = prod.get("nutriments", {})
+    return {
+        "nombre": prod.get("product_name_es") or prod.get("product_name") or "",
+        "marca": prod.get("brands") or "",
+        "cantidad": prod.get("quantity") or "",
+        "ingredientes": prod.get("ingredients_text_es")
+        or prod.get("ingredients_text")
+        or "",
+        "alergenos": prod.get("allergens") or "",
+        "nutriscore": (prod.get("nutriscore_grade") or "").upper(),
+        "nutrientes": {
+            "energia_kcal_100g": nutriments.get("energy-kcal_100g"),
+            "grasas_100g": nutriments.get("fat_100g"),
+            "azucares_100g": nutriments.get("sugars_100g"),
+            "proteinas_100g": nutriments.get("proteins_100g"),
+            "sal_100g": nutriments.get("salt_100g"),
+        },
+    }
+
+
+def obtener_ficha_ean(
+    conn: sqlite3.Connection, ean: str, refrescar: bool = False
+) -> Dict[str, Any]:
+    ean_limpio = re.sub(r"\D", "", ean)
+    row = conn.execute(
+        """
+        SELECT ean, item_lista, nombre_api, marca, cantidad_envase, ingredientes, alergenos, nutriscore, nutrientes_json
+        FROM catalogo_ean WHERE ean = ?
+        """,
+        (ean_limpio,),
+    ).fetchone()
+    if row and not refrescar:
+        return {
+            "ean": row[0],
+            "item_lista": row[1],
+            "nombre": row[2],
+            "marca": row[3],
+            "cantidad": row[4],
+            "ingredientes": row[5],
+            "alergenos": row[6],
+            "nutriscore": row[7],
+            "nutrientes": json.loads(row[8]) if row[8] else {},
+        }
+
+    api = consultar_open_food_facts(ean_limpio) or {}
+    ahora = datetime.now().isoformat(timespec="seconds")
+    item_previo = row[1] if row else None
+    conn.execute(
+        """
+        INSERT INTO catalogo_ean (
+            ean, item_lista, nombre_api, marca, cantidad_envase, ingredientes, alergenos, nutriscore, nutrientes_json, actualizado_en
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(ean) DO UPDATE SET
+            nombre_api = excluded.nombre_api,
+            marca = excluded.marca,
+            cantidad_envase = excluded.cantidad_envase,
+            ingredientes = excluded.ingredientes,
+            alergenos = excluded.alergenos,
+            nutriscore = excluded.nutriscore,
+            nutrientes_json = excluded.nutrientes_json,
+            actualizado_en = excluded.actualizado_en
+        """,
+        (
+            ean_limpio,
+            item_previo,
+            api.get("nombre", ""),
+            api.get("marca", ""),
+            api.get("cantidad", ""),
+            api.get("ingredientes", ""),
+            api.get("alergenos", ""),
+            api.get("nutriscore", ""),
+            json.dumps(api.get("nutrientes", {}), ensure_ascii=False),
+            ahora,
+        ),
+    )
+    conn.commit()
+    return {
+        "ean": ean_limpio,
+        "item_lista": item_previo,
+        "nombre": api.get("nombre", ""),
+        "marca": api.get("marca", ""),
+        "cantidad": api.get("cantidad", ""),
+        "ingredientes": api.get("ingredientes", ""),
+        "alergenos": api.get("alergenos", ""),
+        "nutriscore": api.get("nutriscore", ""),
+        "nutrientes": api.get("nutrientes", {}),
+    }
+
+
+def vincular_ean(conn: sqlite3.Connection, ean: str, item_lista: str) -> None:
+    ean_limpio = re.sub(r"\D", "", ean)
+    item_norm = normalizar_texto(item_lista)
+    obtener_ficha_ean(conn, ean_limpio)
+    ahora = datetime.now().isoformat(timespec="seconds")
+    conn.execute(
+        "UPDATE catalogo_ean SET item_lista = ?, actualizado_en = ? WHERE ean = ?",
+        (item_norm, ahora, ean_limpio),
+    )
+    conn.execute(
+        """
+        INSERT INTO lista_compra (item, comprado, actualizado_en)
+        VALUES (?, 0, ?)
+        ON CONFLICT(item) DO NOTHING
+        """,
+        (item_norm, ahora),
+    )
+    conn.commit()
+
+
+def marcar_ean_comprado(conn: sqlite3.Connection, ean: str) -> Dict[str, Any]:
+    ficha = obtener_ficha_ean(conn, ean)
+    item = ficha.get("item_lista")
+    marcado = False
+    if item:
+        ahora = datetime.now().isoformat(timespec="seconds")
+        conn.execute(
+            "UPDATE lista_compra SET comprado = 1, actualizado_en = ? WHERE item = ?",
+            (ahora, item),
+        )
+        conn.commit()
+        marcado = True
+    ficha["marcado"] = marcado
+    return ficha
+
+
+st.set_page_config(page_title="Tickets y Lista", layout="wide")
+st.title("Control de Tickets y Lista (Mercadona / Hipercor)")
+
+conn = init_db()
+
+tab_tickets, tab_ean, tab_lista, tab_evol = st.tabs(
+    ["Ticket OCR", "Código EAN", "Lista Keep", "Evolución"]
+)
+
+with tab_tickets:
+    col1, col2 = st.columns(2)
+    comercio = col1.selectbox("Comercio", ["Mercadona", "Hipercor"])
+    fecha_ticket = col2.date_input("Fecha", value=datetime.now().date()).strftime(
+        "%Y-%m-%d"
+    )
+
+    foto_ticket = st.camera_input("Sacar foto al ticket") or st.file_uploader(
+        "O subir imagen de ticket", type=["jpg", "jpeg", "png", "webp"]
+    )
+    texto_ocr = ""
+    if foto_ticket is not None:
+        try:
+            texto_ocr = ocr_imagen_bytes(foto_ticket.getvalue())
+        except Exception as exc:
+            st.warning(f"OCR no disponible aquí: {exc}")
+
+    texto_editado = st.text_area(
+        "Revisa o pega líneas del ticket", value=texto_ocr, height=180
+    )
+    if st.button("Guardar ticket y marcar lista", type="primary"):
+        lineas = parsear_texto_ticket(texto_editado, comercio, fecha_ticket)
+        n = guardar_lineas(conn, lineas)
+        m = marcar_comprados_desde_ticket(conn, lineas)
+        st.success(f"Guardadas {n} líneas. Marcados {m} ítems en la lista.")
+
+with tab_ean:
+    ean_input = st.text_input("EAN / código de barras", placeholder="8480000123456")
+    c1, c2 = st.columns(2)
+    if c1.button("Consultar ficha y marcar"):
+        if ean_input.strip():
+            ficha = marcar_ean_comprado(conn, ean_input)
+            st.json(ficha)
+    refrescar = c2.checkbox("Forzar consulta API")
+    if refrescar and ean_input.strip():
+        st.json(obtener_ficha_ean(conn, ean_input, refrescar=True))
+
+    st.divider()
+    items_actuales = [
+        r[0] for r in conn.execute("SELECT item FROM lista_compra ORDER BY item").fetchall()
+    ]
+    item_vinc = st.selectbox("Vincular EAN a ítem de lista", [""] + items_actuales)
+    if st.button("Guardar vínculo EAN") and ean_input.strip() and item_vinc:
+        vincular_ean(conn, ean_input, item_vinc)
+        st.success(f"EAN {ean_input} vinculado a {item_vinc}.")
+
+with tab_lista:
+    texto_keep = st.text_area(
+        "Pega aquí tu lista de Keep",
+        placeholder="- [ ] Leche desnatada sin lactosa\n- [ ] Aceite oliva virgen",
+        height=140,
+    )
+    if st.button("Importar / actualizar lista"):
+        añadidos = importar_lista_keep_texto(conn, texto_keep)
+        st.success(f"Procesados {añadidos} ítems.")
+
+    df_lista = pd.read_sql_query(
+        "SELECT item, comprado, actualizado_en FROM lista_compra ORDER BY comprado ASC, item ASC",
+        conn,
+    )
+    st.dataframe(df_lista, use_container_width=True)
+
+with tab_evol:
+    com_ev = st.selectbox("Comercio para evolución", ["Mercadona", "Hipercor"], key="ev_com")
+    df_ev = pd.read_sql_query(
+        """
+        SELECT fecha, producto, cantidad, precio_unitario, importe
+        FROM compras
+        WHERE comercio = ?
+        ORDER BY fecha ASC, id ASC
+        """,
+        conn,
+        params=(com_ev.upper(),),
+    )
+    if df_ev.empty:
+        st.info("Todavía no hay compras guardadas para este comercio.")
+    else:
+        productos = sorted(df_ev["producto"].unique().tolist())
+        sel = st.selectbox("Producto", productos)
+        sub = df_ev[df_ev["producto"] == sel]
+        st.line_chart(sub.set_index("fecha")["precio_unitario"])
+        st.dataframe(sub, use_container_width=True)
