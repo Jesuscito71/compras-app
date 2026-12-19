@@ -89,8 +89,9 @@ def init_db(db_path: Path = DB_PATH) -> sqlite3.Connection:
 
 
 def normalizar_texto(texto: str) -> str:
-    limpio = re.sub(r"\s+", " ", texto.strip().upper())
-    limpio = re.sub(r"[^\w\s%/-]", "", limpio)
+    limpio = re.sub(r"^\s*[-*•\[\]xX\s]+", "", texto.strip())
+    limpio = re.sub(r"\s+", " ", limpio.upper())
+    limpio = re.sub(r"[^\w\s%/]", "", limpio).strip()
     return limpio
 
 
@@ -196,14 +197,7 @@ def importar_lista_keep_texto(conn: sqlite3.Connection, texto_keep: str) -> int:
         linea = raw.strip()
         if not linea:
             continue
-        linea = re.sub(r"^[-*•]\s*", "", linea)
-        comprado = 0
-        if re.match(r"^\[[xX]\]\s*", linea):
-            comprado = 1
-            linea = re.sub(r"^\[[xX]\]\s*", "", linea)
-        elif re.match(r"^\[\s*\]\s*", linea):
-            linea = re.sub(r"^\[\s*\]\s*", "", linea)
-
+        comprado = 1 if re.match(r"^[-*•\s]*\[[xX]\]", linea) else 0
         item = normalizar_texto(linea)
         if not item:
             continue
@@ -221,6 +215,17 @@ def importar_lista_keep_texto(conn: sqlite3.Connection, texto_keep: str) -> int:
         añadidos += 1
     conn.commit()
     return añadidos
+
+
+def reiniciar_marcas_lista(conn: sqlite3.Connection) -> None:
+    ahora = datetime.now().isoformat(timespec="seconds")
+    conn.execute("UPDATE lista_compra SET comprado = 0, actualizado_en = ?", (ahora,))
+    conn.commit()
+
+
+def borrar_lista_completa(conn: sqlite3.Connection) -> None:
+    conn.execute("DELETE FROM lista_compra")
+    conn.commit()
 
 
 def marcar_comprados_desde_ticket(
@@ -563,6 +568,17 @@ with tab_lista:
     if st.button("Importar / actualizar lista", type="primary"):
         añadidos = importar_lista_keep_texto(conn, texto_keep)
         st.success(f"Procesados {añadidos} ítems.")
+        st.rerun()
+
+    c_rst, c_del = st.columns(2)
+    if c_rst.button("Reiniciar marcas (a 0)"):
+        reiniciar_marcas_lista(conn)
+        st.success("Todas las marcas han vuelto a 0.")
+        st.rerun()
+    if c_del.button("Borrar lista completa"):
+        borrar_lista_completa(conn)
+        st.warning("Lista borrada. Los vínculos EAN se mantienen.")
+        st.rerun()
 
     df_lista = pd.read_sql_query(
         "SELECT item, comprado, actualizado_en FROM lista_compra ORDER BY comprado ASC, item ASC",
