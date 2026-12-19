@@ -382,6 +382,80 @@ def marcar_ean_comprado(conn: sqlite3.Connection, ean: str) -> Dict[str, Any]:
     return ficha
 
 
+def mostrar_ficha_bonita(ficha: Dict[str, Any]) -> None:
+    nombre = ficha.get("nombre") or "Producto sin nombre en catálogo"
+    marca = ficha.get("marca") or "Marca no indicada"
+    cantidad = ficha.get("cantidad") or "-"
+    ean = ficha.get("ean") or "-"
+    item_lista = ficha.get("item_lista")
+    marcado = ficha.get("marcado", False)
+    nutriscore = (ficha.get("nutriscore") or "").upper()
+    alergenos = (ficha.get("alergenos") or "").strip()
+    ingredientes = (ficha.get("ingredientes") or "").strip()
+    nut = ficha.get("nutrientes") or {}
+
+    colores_ns = {
+        "A": "#038141",
+        "B": "#85BB2F",
+        "C": "#FECB02",
+        "D": "#EE8100",
+        "E": "#E63E11",
+    }
+    badge_ns = ""
+    if nutriscore in colores_ns:
+        color = colores_ns[nutriscore]
+        badge_ns = (
+            f'<span style="background:{color};color:#fff;padding:4px 10px;'
+            f'border-radius:999px;font-weight:700;font-size:0.85rem;">'
+            f'Nutri-Score {nutriscore}</span>'
+        )
+
+    estado_lista = (
+        f'<span style="color:#22c55e;font-weight:600;">✅ Marcado: {item_lista}</span>'
+        if marcado and item_lista
+        else (
+            f'<span style="color:#f59e0b;font-weight:600;">🔗 Vinculado a: {item_lista}</span>'
+            if item_lista
+            else '<span style="color:#9ca3af;">ℹ️ Aún sin vincular a la lista</span>'
+        )
+    )
+
+    st.markdown(
+        f"""
+        <div style="background:#1a1c24;border:1px solid #2e3240;border-radius:14px;padding:16px 18px;margin:10px 0 14px 0;">
+            <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap;">
+                <div>
+                    <div style="font-size:1.25rem;font-weight:700;color:#f3f4f6;">{nombre}</div>
+                    <div style="font-size:0.9rem;color:#9ca3af;margin-top:2px;">{marca} · {cantidad} · EAN {ean}</div>
+                </div>
+                <div>{badge_ns}</div>
+            </div>
+            <div style="margin-top:10px;font-size:0.92rem;">{estado_lista}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    st.markdown("#### Información nutricional (por 100 g / ml)")
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Energía", f"{nut['energia_kcal_100g']} kcal" if nut.get("energia_kcal_100g") is not None else "-")
+    c2.metric("Grasas", f"{nut['grasas_100g']} g" if nut.get("grasas_100g") is not None else "-")
+    c3.metric("Azúcares", f"{nut['azucares_100g']} g" if nut.get("azucares_100g") is not None else "-")
+    c4, c5 = st.columns(2)
+    c4.metric("Proteínas", f"{nut['proteinas_100g']} g" if nut.get("proteinas_100g") is not None else "-")
+    c5.metric("Sal", f"{nut['sal_100g']} g" if nut.get("sal_100g") is not None else "-")
+
+    if alergenos:
+        st.warning(f"**Alérgenos:** {alergenos.replace('en:', '').replace('es:', '')}")
+
+    if ingredientes:
+        st.markdown("#### Ingredientes")
+        st.caption(ingredientes)
+
+    with st.expander("Ver datos técnicos (JSON)"):
+        st.json(ficha)
+
+
 st.set_page_config(page_title="Tickets y Lista", layout="wide")
 st.title("Control de Tickets y Lista (Mercadona / Hipercor)")
 
@@ -438,13 +512,13 @@ with tab_ean:
         "EAN / código de barras", value=ean_detectado, placeholder="8480000123456"
     )
     c1, c2 = st.columns(2)
-    if c1.button("Consultar ficha y marcar"):
+    if c1.button("Consultar ficha y marcar", type="primary"):
         if ean_input.strip():
             ficha = marcar_ean_comprado(conn, ean_input)
-            st.json(ficha)
+            mostrar_ficha_bonita(ficha)
     refrescar = c2.checkbox("Forzar consulta API")
     if refrescar and ean_input.strip():
-        st.json(obtener_ficha_ean(conn, ean_input, refrescar=True))
+        mostrar_ficha_bonita(obtener_ficha_ean(conn, ean_input, refrescar=True))
 
     st.divider()
     items_actuales = [
