@@ -388,7 +388,9 @@ def _fmt_val(val: Any, unidad: str) -> str:
     return f"{val} {unidad}"
 
 
-def mostrar_ficha_bonita(ficha: Dict[str, Any]) -> None:
+def mostrar_ficha_bonita(
+    conn: sqlite3.Connection, ficha: Dict[str, Any], ean_raw: str
+) -> None:
     nombre = ficha.get("nombre") or "Producto sin nombre en catálogo"
     marca = ficha.get("marca") or "Marca no indicada"
     cantidad = ficha.get("cantidad") or "-"
@@ -468,8 +470,13 @@ def mostrar_ficha_bonita(ficha: Dict[str, Any]) -> None:
         st.markdown("**Ingredientes**")
         st.caption(ingredientes)
 
-    with st.expander("Ver datos técnicos (JSON)"):
-        st.json(ficha)
+    with st.expander("Opciones avanzadas (JSON / refrescar API)"):
+        if st.button("Refrescar desde Open Food Facts", key=f"ref_{ean}"):
+            ficha_ref = obtener_ficha_ean(conn, ean_raw, refrescar=True)
+            st.success("Ficha actualizada desde la API.")
+            st.json(ficha_ref)
+        else:
+            st.json(ficha)
 
 
 st.set_page_config(page_title="Tickets y Lista", layout="wide")
@@ -527,31 +534,33 @@ with tab_ean:
     ean_input = st.text_input(
         "EAN / código de barras", value=ean_detectado, placeholder="8480000123456"
     )
-    c1, c2 = st.columns(2)
-    if c1.button("Consultar ficha y marcar", type="primary"):
+    if st.button("Consultar ficha y marcar", type="primary"):
         if ean_input.strip():
             ficha = marcar_ean_comprado(conn, ean_input)
-            mostrar_ficha_bonita(ficha)
-    refrescar = c2.checkbox("Forzar consulta API")
-    if refrescar and ean_input.strip():
-        mostrar_ficha_bonita(obtener_ficha_ean(conn, ean_input, refrescar=True))
+            mostrar_ficha_bonita(conn, ficha, ean_input)
 
-    st.divider()
     items_actuales = [
         r[0] for r in conn.execute("SELECT item FROM lista_compra ORDER BY item").fetchall()
     ]
-    item_vinc = st.selectbox("Vincular EAN a ítem de lista", [""] + items_actuales)
-    if st.button("Guardar vínculo EAN") and ean_input.strip() and item_vinc:
-        vincular_ean(conn, ean_input, item_vinc)
-        st.success(f"EAN {ean_input} vinculado a {item_vinc}.")
+    with st.expander("Vincular este código a tu lista"):
+        item_vinc = st.selectbox("Ítem de la lista", [""] + items_actuales)
+        if st.button("Guardar vínculo") and ean_input.strip() and item_vinc:
+            vincular_ean(conn, ean_input, item_vinc)
+            st.success(f"EAN {ean_input} vinculado a {item_vinc}.")
 
 with tab_lista:
+    archivo_txt = st.file_uploader("O sube un archivo .txt con tu lista", type=["txt"])
+    texto_inicial = ""
+    if archivo_txt is not None:
+        texto_inicial = archivo_txt.getvalue().decode("utf-8", errors="ignore")
+
     texto_keep = st.text_area(
         "Pega aquí tu lista de Keep",
+        value=texto_inicial,
         placeholder="- [ ] Leche desnatada sin lactosa\n- [ ] Aceite oliva virgen",
         height=140,
     )
-    if st.button("Importar / actualizar lista"):
+    if st.button("Importar / actualizar lista", type="primary"):
         añadidos = importar_lista_keep_texto(conn, texto_keep)
         st.success(f"Procesados {añadidos} ítems.")
 
