@@ -382,6 +382,12 @@ def marcar_ean_comprado(conn: sqlite3.Connection, ean: str) -> Dict[str, Any]:
     return ficha
 
 
+def _fmt_val(val: Any, unidad: str) -> str:
+    if val is None or val == "":
+        return "-"
+    return f"{val} {unidad}"
+
+
 def mostrar_ficha_bonita(ficha: Dict[str, Any]) -> None:
     nombre = ficha.get("nombre") or "Producto sin nombre en catálogo"
     marca = ficha.get("marca") or "Marca no indicada"
@@ -405,8 +411,8 @@ def mostrar_ficha_bonita(ficha: Dict[str, Any]) -> None:
     if nutriscore in colores_ns:
         color = colores_ns[nutriscore]
         badge_ns = (
-            f'<span style="background:{color};color:#fff;padding:4px 10px;'
-            f'border-radius:999px;font-weight:700;font-size:0.85rem;">'
+            f'<span style="background:{color};color:#fff;padding:3px 9px;'
+            f'border-radius:999px;font-weight:700;font-size:0.78rem;">'
             f'Nutri-Score {nutriscore}</span>'
         )
 
@@ -420,36 +426,46 @@ def mostrar_ficha_bonita(ficha: Dict[str, Any]) -> None:
         )
     )
 
+    items_nut = [
+        ("Energía", _fmt_val(nut.get("energia_kcal_100g"), "kcal")),
+        ("Grasas", _fmt_val(nut.get("grasas_100g"), "g")),
+        ("Azúcares", _fmt_val(nut.get("azucares_100g"), "g")),
+        ("Proteínas", _fmt_val(nut.get("proteinas_100g"), "g")),
+        ("Sal", _fmt_val(nut.get("sal_100g"), "g")),
+    ]
+    tarjetas_nut = "".join(
+        f'<div style="background:#12141b;border:1px solid #262a36;border-radius:10px;padding:8px 10px;">'
+        f'<div style="font-size:0.72rem;color:#9ca3af;">{etiqueta}</div>'
+        f'<div style="font-size:0.98rem;font-weight:700;color:#f3f4f6;margin-top:2px;">{valor}</div>'
+        f"</div>"
+        for etiqueta, valor in items_nut
+    )
+
     st.markdown(
         f"""
-        <div style="background:#1a1c24;border:1px solid #2e3240;border-radius:14px;padding:16px 18px;margin:10px 0 14px 0;">
-            <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap;">
+        <div style="background:#1a1c24;border:1px solid #2e3240;border-radius:14px;padding:14px 16px;margin:8px 0 12px 0;">
+            <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;flex-wrap:wrap;">
                 <div>
-                    <div style="font-size:1.25rem;font-weight:700;color:#f3f4f6;">{nombre}</div>
-                    <div style="font-size:0.9rem;color:#9ca3af;margin-top:2px;">{marca} · {cantidad} · EAN {ean}</div>
+                    <div style="font-size:1.08rem;font-weight:700;color:#f3f4f6;">{nombre}</div>
+                    <div style="font-size:0.8rem;color:#9ca3af;margin-top:2px;">{marca} · {cantidad} · EAN {ean}</div>
                 </div>
                 <div>{badge_ns}</div>
             </div>
-            <div style="margin-top:10px;font-size:0.92rem;">{estado_lista}</div>
+            <div style="margin-top:8px;font-size:0.82rem;">{estado_lista}</div>
+            <div style="margin-top:12px;font-size:0.78rem;font-weight:600;color:#cbd5e1;">Nutrientes (100 g / ml)</div>
+            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(92px,1fr));gap:8px;margin-top:6px;">
+                {tarjetas_nut}
+            </div>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-    st.markdown("#### Información nutricional (por 100 g / ml)")
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Energía", f"{nut['energia_kcal_100g']} kcal" if nut.get("energia_kcal_100g") is not None else "-")
-    c2.metric("Grasas", f"{nut['grasas_100g']} g" if nut.get("grasas_100g") is not None else "-")
-    c3.metric("Azúcares", f"{nut['azucares_100g']} g" if nut.get("azucares_100g") is not None else "-")
-    c4, c5 = st.columns(2)
-    c4.metric("Proteínas", f"{nut['proteinas_100g']} g" if nut.get("proteinas_100g") is not None else "-")
-    c5.metric("Sal", f"{nut['sal_100g']} g" if nut.get("sal_100g") is not None else "-")
-
     if alergenos:
         st.warning(f"**Alérgenos:** {alergenos.replace('en:', '').replace('es:', '')}")
 
     if ingredientes:
-        st.markdown("#### Ingredientes")
+        st.markdown("**Ingredientes**")
         st.caption(ingredientes)
 
     with st.expander("Ver datos técnicos (JSON)"):
