@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 import pandas as pd
 import streamlit as st
@@ -21,6 +21,11 @@ try:
     import pytesseract
 except ImportError:
     pytesseract = None
+
+try:
+    from pyzbar.pyzbar import decode as pyzbar_decode
+except ImportError:
+    pyzbar_decode = None
 
 DB_PATH = Path("tickets_compras.db")
 
@@ -87,6 +92,24 @@ def normalizar_texto(texto: str) -> str:
     limpio = re.sub(r"\s+", " ", texto.strip().upper())
     limpio = re.sub(r"[^\w\s%/-]", "", limpio)
     return limpio
+
+
+def leer_codigos_bytes(data: bytes) -> List[str]:
+    if Image is None or pyzbar_decode is None:
+        raise RuntimeError(
+            "Falta pyzbar o libzbar0. Revisa requirements.txt y packages.txt."
+        )
+    img = Image.open(BytesIO(data))
+    resultados = pyzbar_decode(img)
+    if not resultados:
+        gris = img.convert("L")
+        resultados = pyzbar_decode(gris)
+    codigos: List[str] = []
+    for r in resultados:
+        val = r.data.decode("utf-8", errors="ignore").strip()
+        if val and val not in codigos:
+            codigos.append(val)
+    return codigos
 
 
 def parsear_texto_ticket(
@@ -395,7 +418,25 @@ with tab_tickets:
         st.success(f"Guardadas {n} líneas. Marcados {m} ítems en la lista.")
 
 with tab_ean:
-    ean_input = st.text_input("EAN / código de barras", placeholder="8480000123456")
+    st.subheader("Escáner de código de barras")
+    foto_ean = st.camera_input("Haz foto al código de barras") or st.file_uploader(
+        "O sube una foto del código", type=["jpg", "jpeg", "png", "webp"], key="ean_file"
+    )
+    ean_detectado = ""
+    if foto_ean is not None:
+        try:
+            codigos = leer_codigos_bytes(foto_ean.getvalue())
+            if codigos:
+                ean_detectado = codigos[0]
+                st.success(f"Código detectado: {ean_detectado}")
+            else:
+                st.warning("No se ha detectado ningún código en la foto. Prueba más cerca y con buena luz.")
+        except Exception as exc:
+            st.error(f"Error al leer el código: {exc}")
+
+    ean_input = st.text_input(
+        "EAN / código de barras", value=ean_detectado, placeholder="8480000123456"
+    )
     c1, c2 = st.columns(2)
     if c1.button("Consultar ficha y marcar"):
         if ean_input.strip():
